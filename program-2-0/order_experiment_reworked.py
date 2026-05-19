@@ -1,0 +1,1474 @@
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import math
+import os
+import random
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
+
+try:
+    import matplotlib.pyplot as plt
+except Exception:  # pragma: no cover
+    plt = None
+
+
+# ============================================================
+# 1. DATA CLASSES
+# ============================================================
+
+
+@dataclass
+class SupplierProduct:
+    """Товар, який може постачати конкретний постачальник."""
+
+    product_name: str
+    max_quantity: int          # B_ij
+    unit_price: int            # C_ij
+    product_rating: float      # q_ij або рейтинг товару у постачальника, [0; 1]
+
+
+@dataclass
+class Supplier:
+    """Постачальник з рейтингом, транспортними витратами та мінімальною сумою замовлення."""
+
+    name: str
+    supplier_rating: float     # рейтинг постачальника, [0; 1]
+    transport_cost: int        # t_i
+    min_order_amount: int      # M_i
+    products: List[SupplierProduct]
+
+
+@dataclass
+class ProductDemand:
+    """Попит на товар."""
+
+    product_name: str
+    quantity: int              # S_j
+
+
+@dataclass
+class ModelData:
+    """Матричне подання задачі."""
+
+    suppliers: List[Supplier]
+    product_names: List[str]
+    demands: List[int]                  # S_j
+    unit_price: List[List[int]]         # C_ij
+    capacity: List[List[int]]           # B_ij
+    reliability: List[List[float]]      # r_ij
+    min_supplier_rating: float          # R_min
+
+    F1_best: float = 0.0
+    F1_worst: float = 1.0
+    F2_best: float = 1.0
+    F2_worst: float = 0.0
+
+
+@dataclass
+class ValidationResult:
+    """Результат перевірки допустимості розв'язку."""
+
+    is_feasible: bool
+    demand_violations: int
+    capacity_violations: int
+    min_order_violations: int
+    min_order_shortfall: float
+    messages: List[str]
+
+
+@dataclass
+class Metrics:
+    """Показники якості розв'язку."""
+
+    F1: float
+    F2: float
+    alpha_F1: float
+    beta_F2: float
+    active_suppliers: int
+    product_cost: float
+    transport_cost: float
+
+
+@dataclass
+class MethodResult:
+    """Результат запуску одного методу."""
+
+    m: int
+    n: int
+    seed: int
+    run_id: int
+    method: str
+    F1: float
+    F2: float
+    alpha_F1: float
+    beta_F2: float
+    product_cost: float
+    transport_cost: float
+    active_suppliers: int
+    runtime_sec: float
+    is_feasible: bool
+    demand_violations: int
+    capacity_violations: int
+    min_order_violations: int
+    min_order_shortfall: float
+    error: str = ""
+
+
+# ============================================================
+# 2. MODEL BUILDING AND RANDOM INSTANCE GENERATION
+# ============================================================
+
+
+def aggregate_demands(required_products: List[ProductDemand]) -> Tuple[List[str], List[int]]:
+    """Агрегує попит за назвами товарів."""
+
+    aggregated: Dict[str, int] = {}
+    for item in required_products:
+        aggregated[item.product_name] = aggregated.get(item.product_name, 0) + int(item.quantity)
+
+    product_names = sorted(aggregated.keys(), key=lambda x: int(x[1:]) if x[1:].isdigit() else x)
+    demands = [aggregated[name] for name in product_names]
+    return product_names, demands
+
+
+def fix_capacities_for_demands(
+    suppliers: List[Supplier],
+    required_products: List[ProductDemand],
+    rng: random.Random,
+) -> None:
+    """
+    Гарантує, що для кожного товару сумарна потужність постачальників не менша за попит.
+    Це забезпечує базову можливість виконати обмеження попиту.
+    """
+
+    product_names, demands = aggregate_demands(required_products)
+    product_to_demand = dict(zip(product_names, demands))
+
+    for product_name, demand in product_to_demand.items():
+        total_capacity = 0
+        for supplier in suppliers:
+            for sp in supplier.products:
+                if sp.product_name == product_name:
+                    total_capacity += sp.max_quantity
+
+        if total_capacity >= demand:
+            continue
+
+        deficit = demand - total_capacity
+        target_supplier = rng.choice(suppliers)
+        existing = next((sp for sp in target_supplier.products if sp.product_name == product_name), None)
+        extra_capacity = max(1, math.ceil(deficit * 1.2))
+
+        if existing is not None:
+            existing.max_quantity += extra_capacity
+        else:
+            target_supplier.products.append(
+                SupplierProduct(
+                    product_name=product_name,
+                    max_quantity=extra_capacity,
+                    unit_price=rng.randint(10, 100),
+                    product_rating=rng.uniform(0.5, 1.0),
+                )
+            )
+
+
+def generate_instance(
+    num_suppliers: int,
+    num_products: int,
+    seed: int,
+    *,
+    demand_range: Tuple[int, int] = (100, 500),
+    products_per_supplier_range: Tuple[int, int] = (50, 100),
+    price_range: Tuple[int, int] = (10, 100),
+    transport_cost_range: Tuple[int, int] = (1000, 10000),
+    supplier_rating_range: Tuple[float, float] = (0.5, 1.0),
+    product_rating_range: Tuple[float, float] = (0.5, 1.0),
+    min_order_amount_range: Tuple[int, int] = (5000, 30000),
+    min_supplier_rating: float = 0.5,
+) -> Tuple[List[Supplier], List[ProductDemand], float]:
+    """
+    Генерує один незалежний тестовий набір даних у контрольованих діапазонах.
+
+    Важливо: seed фіксує конкретну задачу. Для одного seed всі методи отримують однакові дані.
+    """
+
+    rng = random.Random(seed)
+
+    product_names = [f"A{j + 1}" for j in range(num_products)]
+    required_products = [
+        ProductDemand(product_name=name, quantity=rng.randint(*demand_range))
+        for name in product_names
+    ]
+
+    min_pps = min(products_per_supplier_range[0], num_products)
+    max_pps = min(products_per_supplier_range[1], num_products)
+    if min_pps > max_pps:
+        min_pps = max_pps
+
+    suppliers: List[Supplier] = []
+    for i in range(num_suppliers):
+        product_count = rng.randint(min_pps, max_pps)
+        product_indices = rng.sample(range(num_products), product_count)
+
+        products: List[SupplierProduct] = []
+        for idx in product_indices:
+            demand_j = required_products[idx].quantity
+            min_capacity = max(1, int(0.30 * demand_j))
+            max_capacity = max(min_capacity, int(1.50 * demand_j))
+
+            products.append(
+                SupplierProduct(
+                    product_name=product_names[idx],
+                    max_quantity=rng.randint(min_capacity, max_capacity),
+                    unit_price=rng.randint(*price_range),
+                    product_rating=rng.uniform(*product_rating_range),
+                )
+            )
+
+        suppliers.append(
+            Supplier(
+                name=f"P{i + 1}",
+                supplier_rating=rng.uniform(*supplier_rating_range),
+                transport_cost=rng.randint(*transport_cost_range),
+                min_order_amount=rng.randint(*min_order_amount_range),
+                products=products,
+            )
+        )
+
+    fix_capacities_for_demands(suppliers, required_products, rng)
+    return suppliers, required_products, min_supplier_rating
+
+
+def build_model_data(
+    suppliers: List[Supplier],
+    required_products: List[ProductDemand],
+    min_supplier_rating: float,
+) -> ModelData:
+    """Будує матриці C_ij, B_ij, r_ij із сирих даних."""
+
+    filtered_suppliers = [s for s in suppliers if s.supplier_rating >= min_supplier_rating]
+    if not filtered_suppliers:
+        raise ValueError("Після фільтрації за R_min не залишилося жодного постачальника.")
+
+    product_names, demands = aggregate_demands(required_products)
+    product_to_index = {name: idx for idx, name in enumerate(product_names)}
+
+    m = len(filtered_suppliers)
+    n = len(product_names)
+
+    unit_price = [[0 for _ in range(n)] for _ in range(m)]
+    capacity = [[0 for _ in range(n)] for _ in range(m)]
+    reliability = [[0.0 for _ in range(n)] for _ in range(m)]
+
+    for i, supplier in enumerate(filtered_suppliers):
+        for sp in supplier.products:
+            if sp.product_name not in product_to_index:
+                continue
+            j = product_to_index[sp.product_name]
+            capacity[i][j] = int(sp.max_quantity)
+            unit_price[i][j] = int(sp.unit_price)
+            reliability[i][j] = supplier.supplier_rating * sp.product_rating
+
+    for j, product_name in enumerate(product_names):
+        total_capacity = sum(capacity[i][j] for i in range(m))
+        if total_capacity < demands[j]:
+            raise ValueError(
+                f"Недостатня сумарна потужність для {product_name}: "
+                f"B_sum={total_capacity}, S_j={demands[j]}"
+            )
+
+    model = ModelData(
+        suppliers=filtered_suppliers,
+        product_names=product_names,
+        demands=demands,
+        unit_price=unit_price,
+        capacity=capacity,
+        reliability=reliability,
+        min_supplier_rating=min_supplier_rating,
+    )
+    model.F1_best, model.F1_worst = compute_F1_bounds(model)
+    model.F2_best, model.F2_worst = compute_F2_bounds(model)
+    return model
+
+
+# ============================================================
+# 3. OBJECTIVES, NORMALIZATION AND VALIDATION
+# ============================================================
+
+
+def empty_solution(model: ModelData) -> List[List[int]]:
+    return [[0 for _ in model.product_names] for _ in model.suppliers]
+
+
+def clone_solution(x: List[List[int]]) -> List[List[int]]:
+    return [row[:] for row in x]
+
+
+def supplier_quantity(x: List[List[int]], i: int) -> int:
+    return sum(x[i])
+
+
+def supplier_product_cost(model: ModelData, x: List[List[int]], i: int) -> float:
+    return sum(x[i][j] * model.unit_price[i][j] for j in range(len(model.product_names)))
+
+
+def is_supplier_active(x: List[List[int]], i: int) -> bool:
+    return supplier_quantity(x, i) > 0
+
+
+def compute_objectives(model: ModelData, x: List[List[int]]) -> Tuple[float, float, float, float]:
+    """
+    Обчислює F1 і F2.
+
+    F1 = sum_i sum_j x_ij * C_ij + sum_i t_i * y_i.
+
+    F2 подано як середньозважену надійність одиниці замовленої продукції:
+        F2 = sum_i sum_j x_ij * r_ij / sum_j S_j.
+
+    Для фіксованого попиту це еквівалентно максимізації sum_i sum_j x_ij * r_ij,
+    але значення зручно інтерпретувати в межах [0; 1].
+    """
+
+    product_cost = 0.0
+    reliability_total = 0.0
+    transport_cost = 0.0
+
+    for i, supplier in enumerate(model.suppliers):
+        active = False
+        for j in range(len(model.product_names)):
+            qty = x[i][j]
+            if qty <= 0:
+                continue
+            active = True
+            product_cost += qty * model.unit_price[i][j]
+            reliability_total += qty * model.reliability[i][j]
+        if active:
+            transport_cost += supplier.transport_cost
+
+    total_demand = sum(model.demands)
+    F1 = product_cost + transport_cost
+    F2 = reliability_total / total_demand if total_demand > 0 else 0.0
+    return F1, F2, product_cost, transport_cost
+
+
+def allocate_product_by_order(model: ModelData, j: int, supplier_order: List[int]) -> List[Tuple[int, int]]:
+    """Допоміжна функція: розподіляє попит товару j за заданим порядком постачальників."""
+
+    remaining = model.demands[j]
+    allocation: List[Tuple[int, int]] = []
+    for i in supplier_order:
+        if remaining <= 0:
+            break
+        cap = model.capacity[i][j]
+        if cap <= 0:
+            continue
+        qty = min(remaining, cap)
+        if qty > 0:
+            allocation.append((i, qty))
+            remaining -= qty
+
+    if remaining > 0:
+        raise ValueError(f"Не вдалося покрити попит для товару {model.product_names[j]}.")
+
+    return allocation
+
+
+def compute_F1_bounds(model: ModelData) -> Tuple[float, float]:
+    """Оцінює нижню та верхню межі F1 для нормування."""
+
+    m = len(model.suppliers)
+    n = len(model.product_names)
+
+    x_best = empty_solution(model)
+    x_worst = empty_solution(model)
+
+    for j in range(n):
+        cheap_order = sorted(
+            [i for i in range(m) if model.capacity[i][j] > 0],
+            key=lambda i: (model.unit_price[i][j], model.suppliers[i].transport_cost),
+        )
+        expensive_order = sorted(
+            [i for i in range(m) if model.capacity[i][j] > 0],
+            key=lambda i: (-model.unit_price[i][j], -model.suppliers[i].transport_cost),
+        )
+
+        for i, qty in allocate_product_by_order(model, j, cheap_order):
+            x_best[i][j] += qty
+        for i, qty in allocate_product_by_order(model, j, expensive_order):
+            x_worst[i][j] += qty
+
+    F1_best, _, _, _ = compute_objectives(model, x_best)
+    F1_worst, _, _, _ = compute_objectives(model, x_worst)
+
+    if F1_worst <= F1_best:
+        F1_worst = F1_best + 1.0
+
+    return F1_best, F1_worst
+
+
+def compute_F2_bounds(model: ModelData) -> Tuple[float, float]:
+    """Оцінює найкращу та найгіршу середньозважену надійність для нормування."""
+
+    m = len(model.suppliers)
+    n = len(model.product_names)
+
+    x_best = empty_solution(model)
+    x_worst = empty_solution(model)
+
+    for j in range(n):
+        reliable_order = sorted(
+            [i for i in range(m) if model.capacity[i][j] > 0],
+            key=lambda i: (-model.reliability[i][j], model.unit_price[i][j]),
+        )
+        unreliable_order = sorted(
+            [i for i in range(m) if model.capacity[i][j] > 0],
+            key=lambda i: (model.reliability[i][j], model.unit_price[i][j]),
+        )
+
+        for i, qty in allocate_product_by_order(model, j, reliable_order):
+            x_best[i][j] += qty
+        for i, qty in allocate_product_by_order(model, j, unreliable_order):
+            x_worst[i][j] += qty
+
+    _, F2_best, _, _ = compute_objectives(model, x_best)
+    _, F2_worst, _, _ = compute_objectives(model, x_worst)
+
+    if F2_best <= F2_worst:
+        F2_best = F2_worst + 1.0
+
+    return F2_best, F2_worst
+
+
+def compute_alpha_beta(model: ModelData, F1: float, F2: float) -> Tuple[float, float]:
+    """
+    Нормовані оцінки:
+      alpha_F1 -> менше краще;
+      beta_F2  -> менше краще, бо це відхилення від найкращої надійності.
+    """
+
+    F1_clamped = min(max(F1, model.F1_best), model.F1_worst)
+    F2_clamped = min(max(F2, model.F2_worst), model.F2_best)
+
+    alpha = (F1_clamped - model.F1_best) / (model.F1_worst - model.F1_best)
+    beta = (model.F2_best - F2_clamped) / (model.F2_best - model.F2_worst)
+
+    return min(max(alpha, 0.0), 1.0), min(max(beta, 0.0), 1.0)
+
+
+def validate_solution(model: ModelData, x: List[List[int]], *, tolerance: float = 1e-9) -> ValidationResult:
+    """
+    Перевіряє обмеження задачі:
+      1) точне виконання попиту sum_i x_ij = S_j;
+      2) 0 <= x_ij <= B_ij;
+      3) якщо постачальник активний, то sum_j C_ij*x_ij >= M_i.
+    """
+
+    m = len(model.suppliers)
+    n = len(model.product_names)
+    messages: List[str] = []
+    demand_violations = 0
+    capacity_violations = 0
+    min_order_violations = 0
+    min_order_shortfall = 0.0
+
+    for j in range(n):
+        total = sum(x[i][j] for i in range(m))
+        if abs(total - model.demands[j]) > tolerance:
+            demand_violations += 1
+            messages.append(
+                f"Попит для {model.product_names[j]} не виконано: отримано {total}, потрібно {model.demands[j]}."
+            )
+
+    for i in range(m):
+        for j in range(n):
+            if x[i][j] < -tolerance:
+                capacity_violations += 1
+                messages.append(f"x[{i}][{j}] має від'ємне значення {x[i][j]}.")
+            if x[i][j] - model.capacity[i][j] > tolerance:
+                capacity_violations += 1
+                messages.append(
+                    f"Перевищено B_ij для {model.suppliers[i].name}, {model.product_names[j]}: "
+                    f"x={x[i][j]}, B={model.capacity[i][j]}."
+                )
+
+    for i, supplier in enumerate(model.suppliers):
+        if not is_supplier_active(x, i):
+            continue
+        cost_i = supplier_product_cost(model, x, i)
+        if cost_i + tolerance < supplier.min_order_amount:
+            min_order_violations += 1
+            shortfall = supplier.min_order_amount - cost_i
+            min_order_shortfall += shortfall
+            messages.append(
+                f"{supplier.name}: вартість товарів {cost_i:.2f} < M_i={supplier.min_order_amount:.2f}; "
+                f"нестача {shortfall:.2f}."
+            )
+
+    return ValidationResult(
+        is_feasible=(demand_violations == 0 and capacity_violations == 0 and min_order_violations == 0),
+        demand_violations=demand_violations,
+        capacity_violations=capacity_violations,
+        min_order_violations=min_order_violations,
+        min_order_shortfall=min_order_shortfall,
+        messages=messages,
+    )
+
+
+def compute_metrics(model: ModelData, x: List[List[int]]) -> Metrics:
+    F1, F2, product_cost, transport_cost = compute_objectives(model, x)
+    alpha, beta = compute_alpha_beta(model, F1, F2)
+    active = sum(1 for i in range(len(model.suppliers)) if is_supplier_active(x, i))
+    return Metrics(
+        F1=F1,
+        F2=F2,
+        alpha_F1=alpha,
+        beta_F2=beta,
+        active_suppliers=active,
+        product_cost=product_cost,
+        transport_cost=transport_cost,
+    )
+
+
+# ============================================================
+# 4. BASELINE SOLVERS
+# ============================================================
+
+
+def solve_bl_price_raw(model: ModelData) -> List[List[int]]:
+    """BL-1: жадібний розподіл за мінімальною ціною C_ij."""
+
+    m = len(model.suppliers)
+    n = len(model.product_names)
+    x = empty_solution(model)
+
+    for j in range(n):
+        order = sorted(
+            [i for i in range(m) if model.capacity[i][j] > 0],
+            key=lambda i: (model.unit_price[i][j], model.suppliers[i].transport_cost, -model.reliability[i][j]),
+        )
+        for i, qty in allocate_product_by_order(model, j, order):
+            x[i][j] += qty
+
+    return x
+
+
+def solve_bl_reliability_raw(model: ModelData) -> List[List[int]]:
+    """BL-2: жадібний розподіл за максимальною надійністю r_ij."""
+
+    m = len(model.suppliers)
+    n = len(model.product_names)
+    x = empty_solution(model)
+
+    for j in range(n):
+        order = sorted(
+            [i for i in range(m) if model.capacity[i][j] > 0],
+            key=lambda i: (-model.reliability[i][j], model.unit_price[i][j], model.suppliers[i].transport_cost),
+        )
+        for i, qty in allocate_product_by_order(model, j, order):
+            x[i][j] += qty
+
+    return x
+
+
+def solve_initial_overlap_raw(model: ModelData) -> List[List[int]]:
+    """
+    BL-3: початковий евристичний розв'язок.
+
+    Постачальники ранжуються за кількістю товарів, які вони можуть постачати.
+    Це відповідає ідеї етапу A: спочатку віддавати перевагу постачальникам,
+    які можуть покрити більшу кількість позицій і потенційно зменшити транспортні витрати.
+    """
+
+    m = len(model.suppliers)
+    n = len(model.product_names)
+    x = empty_solution(model)
+    remaining = model.demands[:]
+
+    coverage = [sum(1 for j in range(n) if model.capacity[i][j] > 0) for i in range(m)]
+    supplier_order = sorted(
+        range(m),
+        key=lambda i: (-coverage[i], model.suppliers[i].transport_cost, -model.suppliers[i].supplier_rating),
+    )
+
+    for i in supplier_order:
+        products = sorted(
+            [j for j in range(n) if remaining[j] > 0 and model.capacity[i][j] > 0],
+            key=lambda j: (model.unit_price[i][j], -model.reliability[i][j]),
+        )
+        for j in products:
+            if remaining[j] <= 0:
+                continue
+            qty = min(remaining[j], model.capacity[i][j])
+            if qty > 0:
+                x[i][j] += qty
+                remaining[j] -= qty
+
+    if any(v > 0 for v in remaining):
+        missing = [model.product_names[j] for j, v in enumerate(remaining) if v > 0]
+        raise ValueError(f"BL-3 не зміг покрити попит для товарів: {missing[:10]}...")
+
+    return x
+
+
+# ============================================================
+# 5. MINIMUM ORDER REPAIR
+# ============================================================
+
+
+def min_order_violators(model: ModelData, x: List[List[int]]) -> List[int]:
+    """Повертає індекси активних постачальників, які порушують M_i."""
+
+    result = []
+    for i, supplier in enumerate(model.suppliers):
+        if is_supplier_active(x, i) and supplier_product_cost(model, x, i) < supplier.min_order_amount:
+            result.append(i)
+    return result
+
+
+def try_remove_supplier(model: ModelData, x: List[List[int]], i_remove: int) -> Optional[List[List[int]]]:
+    """
+    Пробує повністю прибрати постачальника i_remove, перерозподіливши його обсяги іншим.
+    Попит залишається точним, бо обсяги тільки переносяться між постачальниками.
+    """
+
+    m = len(model.suppliers)
+    n = len(model.product_names)
+    candidate = clone_solution(x)
+
+    for j in range(n):
+        qty_to_move = candidate[i_remove][j]
+        if qty_to_move <= 0:
+            continue
+
+        candidate[i_remove][j] = 0
+        remaining = qty_to_move
+
+        receivers = [
+            i for i in range(m)
+            if i != i_remove and model.capacity[i][j] - candidate[i][j] > 0
+        ]
+        receivers.sort(
+            key=lambda i: (
+                0 if is_supplier_active(candidate, i) else 1,
+                model.unit_price[i][j],
+                -model.reliability[i][j],
+                model.suppliers[i].transport_cost,
+            )
+        )
+
+        for i_to in receivers:
+            free_capacity = model.capacity[i_to][j] - candidate[i_to][j]
+            delta = min(remaining, free_capacity)
+            if delta <= 0:
+                continue
+            candidate[i_to][j] += delta
+            remaining -= delta
+            if remaining <= 0:
+                break
+
+        if remaining > 0:
+            return None
+
+    return candidate
+
+
+def try_fill_supplier_to_minimum(model: ModelData, x: List[List[int]], i_target: int) -> Optional[List[List[int]]]:
+    """
+    Пробує збільшити вартість замовлення у постачальника i_target до M_i
+    за рахунок перенесення частини обсягів від інших постачальників.
+    """
+
+    m = len(model.suppliers)
+    n = len(model.product_names)
+    candidate = clone_solution(x)
+
+    current_cost = supplier_product_cost(model, candidate, i_target)
+    required_cost = model.suppliers[i_target].min_order_amount
+    if current_cost >= required_cost:
+        return candidate
+
+    # Потенційні перенесення: обираємо ті, де збільшення F1 найменше.
+    moves: List[Tuple[float, int, int]] = []
+    for j in range(n):
+        if model.capacity[i_target][j] - candidate[i_target][j] <= 0:
+            continue
+        if model.unit_price[i_target][j] <= 0:
+            continue
+        for i_from in range(m):
+            if i_from == i_target or candidate[i_from][j] <= 0:
+                continue
+            unit_cost_delta = model.unit_price[i_target][j] - model.unit_price[i_from][j]
+            # Спочатку дешевші/менш болючі перенесення, потім ті, що швидше закривають M_i.
+            moves.append((unit_cost_delta, -model.unit_price[i_target][j], i_from, j))
+
+    moves.sort()
+
+    for _, __, i_from, j in moves:
+        if current_cost >= required_cost:
+            break
+        donor_qty = candidate[i_from][j]
+        free_capacity = model.capacity[i_target][j] - candidate[i_target][j]
+        if donor_qty <= 0 or free_capacity <= 0:
+            continue
+
+        # Скільки одиниць треба, щоб закрити нестачу за M_i.
+        price_target = model.unit_price[i_target][j]
+        needed_by_cost = math.ceil((required_cost - current_cost) / price_target)
+        delta = min(donor_qty, free_capacity, needed_by_cost)
+        if delta <= 0:
+            continue
+
+        candidate[i_from][j] -= delta
+        candidate[i_target][j] += delta
+        current_cost += delta * price_target
+
+    if current_cost >= required_cost:
+        return candidate
+
+    return None
+
+
+def repair_min_order_constraints(model: ModelData, x: List[List[int]], max_iterations: int = 40) -> List[List[int]]:
+    """
+    Швидке евристичне виправлення порушень мінімальної суми замовлення M_i.
+
+    Ідея проста і стабільна для експериментів:
+      1) знаходимо активних постачальників, у яких вартість товарів < M_i;
+      2) спочатку пробуємо "донаповнити" такого постачальника перенесенням обсягів;
+      3) якщо це не допомогло, пробуємо повністю прибрати постачальника;
+      4) приймаємо першу зміну, яка зменшує кількість порушень або сумарну нестачу.
+
+    Цей repair застосовується до всіх методів, щоб BL-1/BL-2/BL-3 і Proposed
+    порівнювалися за однаковими обмеженнями задачі.
+    """
+
+    current = clone_solution(x)
+
+    for _ in range(max_iterations):
+        current_validation = validate_solution(model, current)
+        if current_validation.min_order_violations == 0:
+            return current
+
+        violators = min_order_violators(model, current)
+        if not violators:
+            return current
+
+        violators.sort(
+            key=lambda i: (
+                supplier_product_cost(model, current, i) / max(model.suppliers[i].min_order_amount, 1),
+                supplier_product_cost(model, current, i),
+            )
+        )
+
+        progress = False
+        current_score = (current_validation.min_order_violations, current_validation.min_order_shortfall)
+
+        for i in violators:
+            attempts = [
+                try_fill_supplier_to_minimum(model, current, i),
+                try_remove_supplier(model, current, i),
+            ]
+
+            best_local: Optional[List[List[int]]] = None
+            best_local_score = current_score
+
+            for candidate in attempts:
+                if candidate is None:
+                    continue
+                candidate_validation = validate_solution(model, candidate)
+                # demand/capacity must stay valid; min-order may still need later iterations.
+                if candidate_validation.demand_violations > 0 or candidate_validation.capacity_violations > 0:
+                    continue
+                candidate_score = (
+                    candidate_validation.min_order_violations,
+                    candidate_validation.min_order_shortfall,
+                )
+                if candidate_score < best_local_score:
+                    best_local = candidate
+                    best_local_score = candidate_score
+
+            if best_local is not None:
+                current = best_local
+                progress = True
+                break
+
+        if not progress:
+            break
+
+    return current
+
+# ============================================================
+# 6. PROPOSED METHOD: LOCAL IMPROVEMENT
+# ============================================================
+
+
+def is_better_lexicographic(model: ModelData, candidate: List[List[int]], current: List[List[int]]) -> bool:
+    """
+    Порівняння розв'язків з пріоритетом F1 над F2.
+
+    Кращим є розв'язок, який:
+      1) має менші витрати F1;
+      2) за однакового F1 має більшу надійність F2;
+      3) за однакових F1 та F2 використовує менше активних постачальників.
+    """
+
+    eps = 1e-9
+    cand_val = validate_solution(model, candidate)
+    if not cand_val.is_feasible:
+        return False
+
+    cur_metrics = compute_metrics(model, current)
+    cand_metrics = compute_metrics(model, candidate)
+
+    if cand_metrics.F1 < cur_metrics.F1 - eps:
+        return True
+    if abs(cand_metrics.F1 - cur_metrics.F1) <= eps and cand_metrics.F2 > cur_metrics.F2 + eps:
+        return True
+    if (
+        abs(cand_metrics.F1 - cur_metrics.F1) <= eps
+        and abs(cand_metrics.F2 - cur_metrics.F2) <= eps
+        and cand_metrics.active_suppliers < cur_metrics.active_suppliers
+    ):
+        return True
+    return False
+
+
+def improve_solution(model: ModelData, x: List[List[int]], max_iterations: int = 10) -> List[List[int]]:
+    """
+    Етап B: швидка локальна оптимізація.
+
+    На відміну від початкової чернетки, тут не запускається дорогий repair після
+    кожного дрібного перенесення. Кандидат приймається тільки тоді, коли він одразу
+    зберігає всі обмеження задачі: попит, потужності та M_i.
+
+    Перевіряються два типи переходів:
+      1) повне вилучення активного постачальника;
+      2) перенесення частини товару від дорожчого/менш надійного постачальника
+         до дешевшого/надійнішого постачальника.
+
+    Порівняння лексикографічне: спершу мінімізуємо F1, а за однакового F1
+    максимізуємо F2.
+    """
+
+    current = repair_min_order_constraints(model, x)
+    if not validate_solution(model, current).is_feasible:
+        return current
+
+    m = len(model.suppliers)
+    n = len(model.product_names)
+    eps = 1e-9
+
+    for _ in range(max_iterations):
+        changed = False
+
+        # ------------------------------------------------------------
+        # 1) Правило скорочення кількості активних постачальників:
+        #    пробуємо прибрати постачальника повністю.
+        # ------------------------------------------------------------
+        active_suppliers = [i for i in range(m) if is_supplier_active(current, i)]
+        active_suppliers.sort(
+            key=lambda i: (
+                supplier_product_cost(model, current, i),
+                -model.suppliers[i].transport_cost,
+            )
+        )
+
+        for i_remove in active_suppliers:
+            candidate = try_remove_supplier(model, current, i_remove)
+            if candidate is None:
+                continue
+            candidate = repair_min_order_constraints(model, candidate, max_iterations=20)
+            if is_better_lexicographic(model, candidate, current):
+                current = candidate
+                changed = True
+                break
+
+        if changed:
+            continue
+
+        # ------------------------------------------------------------
+        # 2) Локальні перенесення в межах одного товару.
+        # ------------------------------------------------------------
+        best_candidate: Optional[List[List[int]]] = None
+        best_metrics = compute_metrics(model, current)
+
+        for j in range(n):
+            donors = [i for i in range(m) if current[i][j] > 0]
+            receivers = [i for i in range(m) if model.capacity[i][j] > current[i][j]]
+
+            # Донори: спочатку дорожчі та менш надійні.
+            donors.sort(key=lambda i: (-model.unit_price[i][j], model.reliability[i][j]))
+            donors = donors[:5]
+            # Приймачі: спочатку дешевші та надійніші.
+            receivers.sort(key=lambda i: (model.unit_price[i][j], -model.reliability[i][j]))
+            receivers = receivers[:5]
+
+            for i_from in donors:
+                qty_from = current[i_from][j]
+                if qty_from <= 0:
+                    continue
+
+                for i_to in receivers:
+                    if i_to == i_from:
+                        continue
+                    free_capacity = model.capacity[i_to][j] - current[i_to][j]
+                    if free_capacity <= 0:
+                        continue
+
+                    # Якщо приймач і дорожчий, і не надійніший, такий рух не має сенсу.
+                    cheaper = model.unit_price[i_to][j] < model.unit_price[i_from][j]
+                    same_price_more_reliable = (
+                        model.unit_price[i_to][j] == model.unit_price[i_from][j]
+                        and model.reliability[i_to][j] > model.reliability[i_from][j]
+                    )
+                    if not cheaper and not same_price_more_reliable:
+                        continue
+
+                    # Пробуємо найбільший можливий перенос. Це зменшує кількість перевірок.
+                    delta = min(qty_from, free_capacity)
+                    if delta <= 0:
+                        continue
+
+                    candidate = clone_solution(current)
+                    candidate[i_from][j] -= delta
+                    candidate[i_to][j] += delta
+
+                    validation = validate_solution(model, candidate)
+                    if not validation.is_feasible:
+                        # Якщо максимальний перенос порушив M_i, пробуємо менший перенос,
+                        # який залишає донора вище M_i або повністю його вимикає.
+                        donor_cost_before = supplier_product_cost(model, current, i_from)
+                        donor_min = model.suppliers[i_from].min_order_amount
+                        donor_unit_price = model.unit_price[i_from][j]
+
+                        possible_deltas = []
+                        # Варіант: не зламати мінімальну суму донора.
+                        if donor_unit_price > 0:
+                            max_without_breaking = math.floor((donor_cost_before - donor_min) / donor_unit_price)
+                            if max_without_breaking > 0:
+                                possible_deltas.append(min(delta, max_without_breaking))
+                        # Варіант: повністю забрати цей товар у донора.
+                        possible_deltas.append(delta)
+
+                        candidate = None
+                        for d in sorted(set(possible_deltas), reverse=True):
+                            if d <= 0:
+                                continue
+                            tmp = clone_solution(current)
+                            tmp[i_from][j] -= d
+                            tmp[i_to][j] += d
+                            if validate_solution(model, tmp).is_feasible:
+                                candidate = tmp
+                                break
+                        if candidate is None:
+                            continue
+
+                    candidate_metrics = compute_metrics(model, candidate)
+                    better = False
+                    if candidate_metrics.F1 < best_metrics.F1 - eps:
+                        better = True
+                    elif abs(candidate_metrics.F1 - best_metrics.F1) <= eps and candidate_metrics.F2 > best_metrics.F2 + eps:
+                        better = True
+                    elif (
+                        abs(candidate_metrics.F1 - best_metrics.F1) <= eps
+                        and abs(candidate_metrics.F2 - best_metrics.F2) <= eps
+                        and candidate_metrics.active_suppliers < best_metrics.active_suppliers
+                    ):
+                        better = True
+
+                    if better:
+                        best_candidate = candidate
+                        best_metrics = candidate_metrics
+
+        if best_candidate is not None and is_better_lexicographic(model, best_candidate, current):
+            current = best_candidate
+            changed = True
+
+        if not changed:
+            break
+
+    return current
+
+# Public solver wrappers. Усі baseline-методи теж проходять repair,
+# щоб порівняння було чесним щодо мінімальної суми замовлення M_i.
+
+
+def solve_bl_price(model: ModelData) -> List[List[int]]:
+    return repair_min_order_constraints(model, solve_bl_price_raw(model))
+
+
+def solve_bl_reliability(model: ModelData) -> List[List[int]]:
+    return repair_min_order_constraints(model, solve_bl_reliability_raw(model))
+
+
+def solve_bl_initial(model: ModelData) -> List[List[int]]:
+    return repair_min_order_constraints(model, solve_initial_overlap_raw(model))
+
+
+def solve_proposed(model: ModelData) -> List[List[int]]:
+    initial = solve_initial_overlap_raw(model)
+    repaired = repair_min_order_constraints(model, initial)
+    return improve_solution(model, repaired)
+
+
+METHODS: Dict[str, Callable[[ModelData], List[List[int]]]] = {
+    "BL-1 price": solve_bl_price,
+    "BL-2 reliability": solve_bl_reliability,
+    "BL-3 initial": solve_bl_initial,
+    "Proposed": solve_proposed,
+}
+
+
+# ============================================================
+# 7. METHOD EVALUATION AND EXPERIMENT LOOP
+# ============================================================
+
+
+def evaluate_method(
+    model: ModelData,
+    method_name: str,
+    solver: Callable[[ModelData], List[List[int]]],
+    *,
+    m: int,
+    n: int,
+    seed: int,
+    run_id: int,
+) -> MethodResult:
+    """Запускає один метод на одній задачі та повертає всі метрики."""
+
+    started = time.perf_counter()
+    try:
+        x = solver(model)
+        runtime = time.perf_counter() - started
+        validation = validate_solution(model, x)
+        metrics = compute_metrics(model, x)
+        return MethodResult(
+            m=m,
+            n=n,
+            seed=seed,
+            run_id=run_id,
+            method=method_name,
+            F1=metrics.F1,
+            F2=metrics.F2,
+            alpha_F1=metrics.alpha_F1,
+            beta_F2=metrics.beta_F2,
+            product_cost=metrics.product_cost,
+            transport_cost=metrics.transport_cost,
+            active_suppliers=metrics.active_suppliers,
+            runtime_sec=runtime,
+            is_feasible=validation.is_feasible,
+            demand_violations=validation.demand_violations,
+            capacity_violations=validation.capacity_violations,
+            min_order_violations=validation.min_order_violations,
+            min_order_shortfall=validation.min_order_shortfall,
+            error="" if validation.is_feasible else " | ".join(validation.messages[:3]),
+        )
+    except Exception as exc:
+        runtime = time.perf_counter() - started
+        return MethodResult(
+            m=m,
+            n=n,
+            seed=seed,
+            run_id=run_id,
+            method=method_name,
+            F1=float("nan"),
+            F2=float("nan"),
+            alpha_F1=float("nan"),
+            beta_F2=float("nan"),
+            product_cost=float("nan"),
+            transport_cost=float("nan"),
+            active_suppliers=0,
+            runtime_sec=runtime,
+            is_feasible=False,
+            demand_violations=0,
+            capacity_violations=0,
+            min_order_violations=0,
+            min_order_shortfall=0.0,
+            error=str(exc),
+        )
+
+
+def run_experiments(
+    *,
+    m_values: List[int],
+    num_products: int,
+    runs_per_m: int,
+    base_seed: int,
+    output_dir: Path,
+    make_plots: bool = True,
+) -> None:
+    """Основний цикл експериментів."""
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    raw_results: List[MethodResult] = []
+
+    for m in m_values:
+        print(f"\n=== m = {m}, n = {num_products} ===")
+        for run_id in range(1, runs_per_m + 1):
+            # Один seed = одна задача. На цій задачі запускаються всі методи.
+            seed = base_seed + m * 10_000 + run_id
+            suppliers, demands, min_rating = generate_instance(
+                num_suppliers=m,
+                num_products=num_products,
+                seed=seed,
+            )
+            model = build_model_data(suppliers, demands, min_rating)
+
+            print(f"  run {run_id}/{runs_per_m}, seed={seed}")
+            for method_name, solver in METHODS.items():
+                result = evaluate_method(
+                    model,
+                    method_name,
+                    solver,
+                    m=m,
+                    n=num_products,
+                    seed=seed,
+                    run_id=run_id,
+                )
+                raw_results.append(result)
+                status = "OK" if result.is_feasible else "NOT FEASIBLE"
+                print(
+                    f"    {method_name:<18} {status:<12} "
+                    f"F1={result.F1:.2f} F2={result.F2:.4f} "
+                    f"active={result.active_suppliers} time={result.runtime_sec:.4f}s"
+                )
+
+    raw_path = output_dir / "raw_results.csv"
+    summary_path = output_dir / "summary_results.csv"
+    improvement_path = output_dir / "improvements.csv"
+    params_path = output_dir / "experiment_parameters.txt"
+
+    write_raw_results(raw_results, raw_path)
+    summary_rows = build_summary(raw_results)
+    write_dict_rows(summary_rows, summary_path)
+    improvement_rows = build_improvements(raw_results)
+    write_dict_rows(improvement_rows, improvement_path)
+    write_experiment_parameters(params_path, m_values, num_products, runs_per_m, base_seed)
+
+    if make_plots:
+        plot_summary(summary_rows, output_dir)
+        plot_improvements(improvement_rows, output_dir)
+
+    print("\n[Готово]")
+    print(f"  Raw results:      {raw_path}")
+    print(f"  Summary results:  {summary_path}")
+    print(f"  Improvements:     {improvement_path}")
+    print(f"  Parameters:       {params_path}")
+
+
+def finite_values(values: Iterable[float]) -> List[float]:
+    return [v for v in values if isinstance(v, (int, float)) and math.isfinite(v)]
+
+
+def mean(values: Iterable[float]) -> float:
+    vals = finite_values(values)
+    return sum(vals) / len(vals) if vals else float("nan")
+
+
+def std(values: Iterable[float]) -> float:
+    vals = finite_values(values)
+    if len(vals) < 2:
+        return 0.0 if vals else float("nan")
+    avg = mean(vals)
+    return math.sqrt(sum((v - avg) ** 2 for v in vals) / (len(vals) - 1))
+
+
+def build_summary(results: List[MethodResult]) -> List[Dict[str, object]]:
+    """Агрегує сирі результати за m та method."""
+
+    groups: Dict[Tuple[int, str], List[MethodResult]] = defaultdict(list)
+    for r in results:
+        groups[(r.m, r.method)].append(r)
+
+    rows: List[Dict[str, object]] = []
+    for (m, method), items in sorted(groups.items(), key=lambda x: (x[0][0], x[0][1])):
+        feasible_items = [r for r in items if r.is_feasible]
+        rows.append(
+            {
+                "m": m,
+                "method": method,
+                "runs": len(items),
+                "feasible_runs": len(feasible_items),
+                "feasibility_rate": len(feasible_items) / len(items) if items else 0.0,
+                "mean_F1": mean(r.F1 for r in feasible_items),
+                "std_F1": std(r.F1 for r in feasible_items),
+                "mean_F2": mean(r.F2 for r in feasible_items),
+                "std_F2": std(r.F2 for r in feasible_items),
+                "mean_alpha_F1": mean(r.alpha_F1 for r in feasible_items),
+                "mean_beta_F2": mean(r.beta_F2 for r in feasible_items),
+                "mean_runtime_sec": mean(r.runtime_sec for r in items),
+                "std_runtime_sec": std(r.runtime_sec for r in items),
+                "mean_active_suppliers": mean(r.active_suppliers for r in feasible_items),
+                "mean_min_order_violations": mean(r.min_order_violations for r in items),
+                "mean_min_order_shortfall": mean(r.min_order_shortfall for r in items),
+            }
+        )
+
+    return rows
+
+
+def build_improvements(results: List[MethodResult]) -> List[Dict[str, object]]:
+    """
+    Рахує покращення Proposed відносно BL-1, BL-2, BL-3 для кожного seed,
+    а потім усереднює за m.
+    """
+
+    by_instance: Dict[Tuple[int, int], Dict[str, MethodResult]] = defaultdict(dict)
+    for r in results:
+        by_instance[(r.m, r.seed)][r.method] = r
+
+    instance_rows: List[Dict[str, object]] = []
+    for (m, seed), methods in by_instance.items():
+        proposed = methods.get("Proposed")
+        if proposed is None or not proposed.is_feasible:
+            continue
+
+        for baseline_name in ["BL-1 price", "BL-2 reliability", "BL-3 initial"]:
+            baseline = methods.get(baseline_name)
+            if baseline is None or not baseline.is_feasible:
+                continue
+            F1_improvement = ((baseline.F1 - proposed.F1) / baseline.F1 * 100.0) if baseline.F1 else float("nan")
+            F2_improvement = ((proposed.F2 - baseline.F2) / baseline.F2 * 100.0) if baseline.F2 else float("nan")
+            instance_rows.append(
+                {
+                    "m": m,
+                    "seed": seed,
+                    "baseline": baseline_name,
+                    "F1_improvement_percent": F1_improvement,
+                    "F2_improvement_percent": F2_improvement,
+                    "runtime_ratio_proposed_to_baseline": proposed.runtime_sec / baseline.runtime_sec if baseline.runtime_sec else float("nan"),
+                }
+            )
+
+    groups: Dict[Tuple[int, str], List[Dict[str, object]]] = defaultdict(list)
+    for row in instance_rows:
+        groups[(int(row["m"]), str(row["baseline"]))].append(row)
+
+    rows: List[Dict[str, object]] = []
+    for (m, baseline), items in sorted(groups.items(), key=lambda x: (x[0][0], x[0][1])):
+        rows.append(
+            {
+                "m": m,
+                "baseline": baseline,
+                "pairs": len(items),
+                "mean_F1_improvement_percent": mean(float(r["F1_improvement_percent"]) for r in items),
+                "std_F1_improvement_percent": std(float(r["F1_improvement_percent"]) for r in items),
+                "mean_F2_improvement_percent": mean(float(r["F2_improvement_percent"]) for r in items),
+                "std_F2_improvement_percent": std(float(r["F2_improvement_percent"]) for r in items),
+                "mean_runtime_ratio_proposed_to_baseline": mean(float(r["runtime_ratio_proposed_to_baseline"]) for r in items),
+            }
+        )
+
+    return rows
+
+
+# ============================================================
+# 8. OUTPUT
+# ============================================================
+
+
+def write_raw_results(results: List[MethodResult], path: Path) -> None:
+    fieldnames = list(MethodResult.__dataclass_fields__.keys())
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in results:
+            writer.writerow({key: getattr(r, key) for key in fieldnames})
+
+
+def write_dict_rows(rows: List[Dict[str, object]], path: Path) -> None:
+    if not rows:
+        path.write_text("", encoding="utf-8")
+        return
+    fieldnames = list(rows[0].keys())
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def write_experiment_parameters(
+    path: Path,
+    m_values: List[int],
+    num_products: int,
+    runs_per_m: int,
+    base_seed: int,
+) -> None:
+    text = f"""Базові параметри генерації тестових задач
+
+- Кількість постачальників (m): {', '.join(map(str, m_values))}
+- Кількість видів продукції (n): {num_products}
+- Кількість незалежних задач для кожного m: {runs_per_m}
+- Базовий seed: {base_seed}
+- Попит на кожен товар S_j: цілі значення в діапазоні [100; 500]
+- Кожен постачальник може постачати від 50 до 100 товарів
+- Ціна одиниці продукції C_ij: цілі значення в діапазоні [10; 100]
+- Максимальна кількість B_ij: цілі значення, сформовані відносно попиту на товар
+- Транспортні витрати t_i: цілі значення в діапазоні [1000; 10000]
+- Рейтинг постачальника: значення в діапазоні [0.5; 1.0]
+- Рейтинг товару в постачальника: значення в діапазоні [0.5; 1.0]
+- Надійність r_ij: добуток рейтингу постачальника та рейтингу товару
+- Мінімальна сума замовлення M_i: цілі значення в діапазоні [5000; 30000]
+- Мінімально допустимий рейтинг постачальника R_min = 0.5
+
+Порівнювані методи
+
+- BL-1 price: жадібний розподіл за мінімальною ціною C_ij
+- BL-2 reliability: жадібний розподіл за максимальною надійністю r_ij
+- BL-3 initial: початковий евристичний розв'язок за покриттям асортименту
+- Proposed: BL-3 + виправлення обмеження M_i + локальна оптимізація
+
+Для одного seed всі методи запускаються на однаковій задачі. Після цього результати усереднюються за всіма seed для кожного значення m.
+"""
+    path.write_text(text, encoding="utf-8")
+
+
+def plot_line_by_method(
+    rows: List[Dict[str, object]],
+    *,
+    y_key: str,
+    y_label: str,
+    filename: Path,
+) -> None:
+    if plt is None:
+        print("[Увага] matplotlib не встановлено, графіки не побудовано.")
+        return
+
+    methods = sorted({str(row["method"]) for row in rows})
+    plt.figure(figsize=(9, 5))
+    for method in methods:
+        method_rows = sorted([row for row in rows if row["method"] == method], key=lambda r: int(r["m"]))
+        xs = [int(row["m"]) for row in method_rows]
+        ys = [float(row[y_key]) for row in method_rows]
+        plt.plot(xs, ys, marker="o", label=method)
+    plt.xlabel("Кількість постачальників m")
+    plt.ylabel(y_label)
+    plt.title(y_label)
+    plt.grid(True)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(filename, dpi=200)
+    plt.close()
+
+
+def plot_summary(summary_rows: List[Dict[str, object]], output_dir: Path) -> None:
+    plot_line_by_method(
+        summary_rows,
+        y_key="mean_F1",
+        y_label="Середні загальні витрати F1",
+        filename=output_dir / "plot_mean_F1.png",
+    )
+    plot_line_by_method(
+        summary_rows,
+        y_key="mean_F2",
+        y_label="Середня надійність F2",
+        filename=output_dir / "plot_mean_F2.png",
+    )
+    plot_line_by_method(
+        summary_rows,
+        y_key="mean_runtime_sec",
+        y_label="Середній час виконання, с",
+        filename=output_dir / "plot_mean_runtime.png",
+    )
+    plot_line_by_method(
+        summary_rows,
+        y_key="mean_active_suppliers",
+        y_label="Середня кількість активних постачальників",
+        filename=output_dir / "plot_mean_active_suppliers.png",
+    )
+    plot_line_by_method(
+        summary_rows,
+        y_key="feasibility_rate",
+        y_label="Частка допустимих розв'язків",
+        filename=output_dir / "plot_feasibility_rate.png",
+    )
+
+
+def plot_improvement_metric(
+    rows: List[Dict[str, object]],
+    *,
+    y_key: str,
+    y_label: str,
+    filename: Path,
+) -> None:
+    if plt is None:
+        return
+    baselines = sorted({str(row["baseline"]) for row in rows})
+    plt.figure(figsize=(9, 5))
+    for baseline in baselines:
+        baseline_rows = sorted([row for row in rows if row["baseline"] == baseline], key=lambda r: int(r["m"]))
+        xs = [int(row["m"]) for row in baseline_rows]
+        ys = [float(row[y_key]) for row in baseline_rows]
+        plt.plot(xs, ys, marker="o", label=f"Proposed vs {baseline}")
+    plt.axhline(0, linestyle="--", linewidth=1)
+    plt.xlabel("Кількість постачальників m")
+    plt.ylabel(y_label)
+    plt.title(y_label)
+    plt.grid(True)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(filename, dpi=200)
+    plt.close()
+
+
+def plot_improvements(improvement_rows: List[Dict[str, object]], output_dir: Path) -> None:
+    if not improvement_rows:
+        return
+    plot_improvement_metric(
+        improvement_rows,
+        y_key="mean_F1_improvement_percent",
+        y_label="Середнє покращення F1, %",
+        filename=output_dir / "plot_F1_improvement_percent.png",
+    )
+    plot_improvement_metric(
+        improvement_rows,
+        y_key="mean_F2_improvement_percent",
+        y_label="Середнє покращення F2, %",
+        filename=output_dir / "plot_F2_improvement_percent.png",
+    )
+
+
+# ============================================================
+# 9. CLI
+# ============================================================
+
+
+def parse_m_values(raw: str) -> List[int]:
+    return [int(x.strip()) for x in raw.split(",") if x.strip()]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Експериментальне порівняння методів формування замовлень."
+    )
+    parser.add_argument(
+        "--m-values",
+        default="10,12,14,16,18,20,22,24,26,28,30",
+        help="Список значень кількості постачальників через кому.",
+    )
+    parser.add_argument("--products", type=int, default=100, help="Кількість видів продукції n.")
+    parser.add_argument("--runs", type=int, default=10, help="Кількість незалежних задач для кожного m.")
+    parser.add_argument("--base-seed", type=int, default=123, help="Базовий seed для відтворюваності.")
+    parser.add_argument("--output-dir", default="experiment_results", help="Папка для результатів.")
+    parser.add_argument("--no-plots", action="store_true", help="Не будувати графіки.")
+
+    args = parser.parse_args()
+
+    run_experiments(
+        m_values=parse_m_values(args.m_values),
+        num_products=args.products,
+        runs_per_m=args.runs,
+        base_seed=args.base_seed,
+        output_dir=Path(args.output_dir),
+        make_plots=not args.no_plots,
+    )
+
+
+if __name__ == "__main__":
+    main()
